@@ -39,6 +39,13 @@ rpc_urls:
   - "https://lb.drpc.live/robinhood/<your_key>"
 chain_id: 4663
 
+# RPC connection pool: N независимых azuretls сессий = N реальных TCP коннектов
+# на каждый RPC. Round-robin при каждом rpcPost. Больше коннектов = меньше
+# HTTP/2 head-of-line блокировки на broadcast'ах из параллельных кошельков.
+# Default: auto (wallets/4, min 4, max 16). Больше 16 упираемся в rate limit.
+rpc_pool_size: 0           # 0 = auto
+rpc_prewarm_count: 2       # probe req на сессию на RPC (default 2)
+
 # FILES
 keys_file: keys.txt
 wallets_file: wallets.txt
