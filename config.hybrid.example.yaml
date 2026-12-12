@@ -22,12 +22,6 @@ prefetch_gql_lanes: 1
 # Fallback polling если prefetch не отдал voucher
 fallback_delay_ms: 500
 
-# BLOCK GUARD (ждёт пока blockTime на chain >= phase_start)
-phase_start_unix: 1797110400         # = target_time_ms / 1000
-block_guard_enabled: true
-block_guard_rpc: ""                  # default: первый из rpc_urls
-block_guard_poll_ms: 100
-
 # PROXIES (только для GraphQL lane, как zyper)
 # Форматы: ip:port или ip:port:user:pass или http://user:pass@ip:port
 proxy_file: ""                       # пустой = без прокси (direct)
@@ -67,6 +61,13 @@ http_timeout_ms: 12000
 max_idle_conns: 2000
 idle_conn_timeout_sec: 90
 rpc_timeout_ms: 10000
+
+# HTTP pool для OpenSea endpoints (api/mcp/gql.opensea.io).
+# N независимых http.Client'ов = N реальных TCP коннектов к каждому OS host'у.
+# Round-robin при каждом voucher fetch'е. Решает HTTP/2 head-of-line на T0,
+# когда все кошельки одновременно стучатся за voucher через один коннект.
+# Default: auto (wallets/4, min 4, max 16).
+http_pool_size: 0                    # 0 = auto
 
 # TX
 max_fee_gwei: 0.5
