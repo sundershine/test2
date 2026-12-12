@@ -84,6 +84,7 @@ type Config struct {
 	MaxIdleConns        int `yaml:"max_idle_conns"`
 	MaxIdleConnsPerHost int `yaml:"max_idle_conns_per_host"`
 	IdleConnTimeoutSec  int `yaml:"idle_conn_timeout_sec"`
+	HTTPPoolSize        int `yaml:"http_pool_size"` // кол-во независимых http.Client'ов для OS endpoints (= реальных TCP на host). Default: auto (wallets/4, min 4, max 16)
 	RPCTimeoutMs        int `yaml:"rpc_timeout_ms"`
 
 	// ─── TX ─────────────────────────────────────────────────────
@@ -92,7 +93,7 @@ type Config struct {
 	GasLimit    uint64  `yaml:"gas_limit"`
 	MaxPriceEth float64 `yaml:"max_price_eth"` // 0 = выключено
 
-	// ─── HYBRID MODE (pre-fetch + polling + block guard) ───────
+	// ─── HYBRID MODE (pre-fetch + polling) ─────────────────────
 	HybridMode        bool   `yaml:"hybrid_mode"`         // true = новый orchestrator, false = legacy polling
 	PrefetchLeadMs    int    `yaml:"prefetch_lead_ms"`    // старт prefetch'а за N мс до T0 (default 5000)
 	PrefetchHoldMs    int    `yaml:"prefetch_hold_ms"`    // держим prefetch'и до T+N мс (default 2000)
@@ -100,10 +101,7 @@ type Config struct {
 	PrefetchMcpLanes  int    `yaml:"prefetch_mcp_lanes"`  // сколько параллельных MCP prefetch lane'ов
 	PrefetchGqlLanes  int    `yaml:"prefetch_gql_lanes"`  // сколько параллельных GQL prefetch lane'ов
 	FallbackDelayMs   int    `yaml:"fallback_delay_ms"`   // старт burst polling'а если prefetch не успел по T+N мс (default 500)
-	PhaseStartUnix    int64  `yaml:"phase_start_unix"`    // unix seconds, когда stage откроется (для block guard)
-	BlockGuardEnabled bool   `yaml:"block_guard_enabled"` // ждать блок с blockTime >= phaseStart перед broadcast
-	BlockGuardRPC     string `yaml:"block_guard_rpc"`     // RPC для block guard (default: первый из rpc_urls)
-	BlockGuardPollMs  int    `yaml:"block_guard_poll_ms"` // как часто чекать блок (default 100мс)
+	// Block guard removed — relies on target_time_ms accuracy + local NTP sync.
 
 	// ─── PROXY (только для GraphQL lane) ───────────────────────
 	ProxyFile string `yaml:"proxy_file"` // путь к файлу с проксями; пустой = без прокси
@@ -152,50 +150,86 @@ type mcpToolResp struct {
 
 // ─── HTTP CLIENT ────────────────────────────────────────────────────────
 
+// httpClient — для обратной совместимости (fetchGraphQL fallback если pool пуст).
+// Реальная работа идёт через pickHTTPClient() → osClients pool.
 var httpClient *http.Client
+
+// osClients — пул независимых http.Client'ов на OpenSea endpoints.
+// Каждый клиент держит СВОЙ http.Transport = свой connection pool.
+// HTTP/2 мультиплексирует внутри одного Transport'а, но между разными
+// Transport'ами коннекты независимы. Таким образом N клиентов = N реальных
+// TCP+TLS к каждому OS хосту (api/mcp/gql.opensea.io).
+//
+// Round-robin через atomic counter без локов.
+var (
+	osClients   []*http.Client
+	osClientIdx atomic.Uint64
+)
+
+func pickHTTPClient() *http.Client {
+	if len(osClients) == 0 {
+		return httpClient
+	}
+	n := osClientIdx.Add(1) - 1
+	return osClients[n%uint64(len(osClients))]
+}
 
 // MCP session_id per API key. Заполняется при старте через initMCPSessions.
 var mcpSessions sync.Map // apiKey → session_id
 
 // Дампим ровно ОДИН первый success response каждого типа (rest/mcp) чтобы
-// подтвердить что OS не менял shape. Future-proof: если shape поменяется на дропе,
-// мы это увидим в логе первого OK response'а.
+// подтвердить что OS не менял shape.
 var (
 	firstRestDumped sync.Once
 	firstMCPDumped  sync.Once
 )
 
 func initHTTPClient(cfg *Config) {
-	// Пул TCPs на OS endpoint = wallets + 30 (запас)
-	// Так HTTP/2 раскидает streams по множеству коннектов вместо
-	// переполнения одного (→ GOAWAY).
-	osPool := len(cfg.privKeys) + 30
-	if osPool < 50 {
-		osPool = 50 // минимум на случай 1-2 кошельков
+	// Размер pool'а: по аналогии с rpc_pool_size.
+	// Default auto: wallets/4, min 4, max 16.
+	poolSize := cfg.HTTPPoolSize
+	if poolSize == 0 {
+		poolSize = len(cfg.privKeys) / 4
+		if poolSize < 4 {
+			poolSize = 4
+		}
+		if poolSize > 16 {
+			poolSize = 16
+		}
 	}
-	log.Printf("[http] OS pool size = %d TCPs per host", osPool)
 
-	t := &http.Transport{
-		MaxIdleConns:        osPool * 3, // глобальный pool на 3 host'а
-		MaxIdleConnsPerHost: osPool,
-		MaxConnsPerHost:     osPool,
-		IdleConnTimeout:     time.Duration(cfg.IdleConnTimeoutSec) * time.Second,
-		ForceAttemptHTTP2:   true,
-		DisableCompression:  false,
-		DialContext: (&net.Dialer{
-			Timeout:   3 * time.Second,
-			KeepAlive: 30 * time.Second,
-		}).DialContext,
-		TLSHandshakeTimeout:   3 * time.Second,
-		ResponseHeaderTimeout: time.Duration(cfg.HTTPTimeoutMs) * time.Millisecond,
+	buildTransport := func() *http.Transport {
+		t := &http.Transport{
+			MaxIdleConns:        16,
+			MaxIdleConnsPerHost: 4, // в рамках ОДНОГО клиента HTTP/2 всё равно мультиплексирует
+			MaxConnsPerHost:     4,
+			IdleConnTimeout:     time.Duration(cfg.IdleConnTimeoutSec) * time.Second,
+			ForceAttemptHTTP2:   true,
+			DisableCompression:  false,
+			DialContext: (&net.Dialer{
+				Timeout:   3 * time.Second,
+				KeepAlive: 30 * time.Second,
+			}).DialContext,
+			TLSHandshakeTimeout:   3 * time.Second,
+			ResponseHeaderTimeout: time.Duration(cfg.HTTPTimeoutMs) * time.Millisecond,
+		}
+		_ = http2.ConfigureTransport(t)
+		return t
 	}
-	if err := http2.ConfigureTransport(t); err == nil {
-		// h2 priority support
+
+	osClients = make([]*http.Client, poolSize)
+	for i := 0; i < poolSize; i++ {
+		osClients[i] = &http.Client{
+			Timeout:   time.Duration(cfg.HTTPTimeoutMs) * time.Millisecond,
+			Transport: buildTransport(),
+		}
 	}
-	httpClient = &http.Client{
-		Timeout:   time.Duration(cfg.HTTPTimeoutMs) * time.Millisecond,
-		Transport: t,
-	}
+
+	// Legacy singleton: оставляем для fallback пути (пустой pool).
+	httpClient = osClients[0]
+
+	log.Printf("[http] OS client pool: %d independent http.Client's (= %d TCP per OS host)",
+		poolSize, poolSize)
 }
 
 // prefetchDNS — заранее резолвим IP endpoint'ов OpenSea чтобы первые tick'и
@@ -260,7 +294,9 @@ func mcpInitialize(ctx context.Context, apiKey string) (string, error) {
 // и пишет схему интересных тулзов в лог. Это НАСТОЯЩАЯ документация —
 // сервер сам отдаёт inputSchema с required/optional полями.
 func dumpMCPToolSchemas(cfg *Config) {
-	if cfg.Mode != "mcp" && cfg.Mode != "both" {
+	needMCP := cfg.Mode == "mcp" || cfg.Mode == "both" || cfg.Mode == "all" ||
+		(cfg.HybridMode && cfg.PrefetchMcpLanes > 0)
+	if !needMCP {
 		return
 	}
 	// Берём первый ключ, у которого получилось инициализировать сессию
@@ -318,8 +354,8 @@ func dumpMCPToolSchemas(cfg *Config) {
 	var r struct {
 		Result struct {
 			Tools []struct {
-				Name        string          `json:"name"`
-				Description string          `json:"description"`
+				Name        string             `json:"name"`
+				Description string             `json:"description"`
 				InputSchema stdjson.RawMessage `json:"inputSchema"`
 			} `json:"tools"`
 		} `json:"result"`
@@ -330,9 +366,9 @@ func dumpMCPToolSchemas(cfg *Config) {
 	}
 
 	interesting := map[string]bool{
-		"get_mint_action":         true,
-		"check_drop_eligibility":  true,
-		"get_drop_details":        true,
+		"get_mint_action":             true,
+		"check_drop_eligibility":      true,
+		"get_drop_details":            true,
 		"build_drop_mint_transaction": true,
 	}
 	log.Printf("[mcp-schema] got %d tools total", len(r.Result.Tools))
@@ -405,7 +441,7 @@ func fetchREST(ctx context.Context, cfg *Config, apiKey, minter string) (*MintAc
 	req.Header.Set("X-API-KEY", apiKey)
 	req.Header.Set("Accept", "application/json")
 
-	resp, err := httpClient.Do(req)
+	resp, err := pickHTTPClient().Do(req)
 	if err != nil {
 		return nil, fmt.Errorf("http: %w", err)
 	}
@@ -524,7 +560,7 @@ func fetchMCP(ctx context.Context, cfg *Config, apiKey, minter string) (*MintAct
 		req.Header.Set("Mcp-Session-Id", sid.(string))
 	}
 
-	resp, err := httpClient.Do(req)
+	resp, err := pickHTTPClient().Do(req)
 	if err != nil {
 		return nil, fmt.Errorf("http: %w", err)
 	}
@@ -900,8 +936,8 @@ func fetchAllNonces(cfg *Config) map[string]uint64 {
 //
 // Round-robin через atomic counter: лёгкий, не требует lock.
 var (
-	rpcSessions    []*tls_client.Session
-	rpcSessionIdx  atomic.Uint64
+	rpcSessions   []*tls_client.Session
+	rpcSessionIdx atomic.Uint64
 )
 
 // initRPCClient — создаёт pool из RPCPoolSize сессий с Chrome TLS fingerprint.
@@ -1274,10 +1310,10 @@ func main() {
 		cfg.Slug, cfg.Mode, cfg.HybridMode, rb, mb, gb, cfg.PollIntervalMs,
 		cfg.PrefireOffsetMs, cfg.DeadlineMs, len(cfg.apiKeys), len(cfg.privKeys))
 	if cfg.HybridMode {
-		log.Printf("[setup] hybrid: lead=%dms hold=%dms rest_lanes=%d mcp_lanes=%d gql_lanes=%d fallback=T+%dms guard=%t",
+		log.Printf("[setup] hybrid: lead=%dms hold=%dms rest_lanes=%d mcp_lanes=%d gql_lanes=%d fallback=T+%dms",
 			cfg.PrefetchLeadMs, cfg.PrefetchHoldMs,
 			cfg.PrefetchRestLanes, cfg.PrefetchMcpLanes, cfg.PrefetchGqlLanes,
-			cfg.FallbackDelayMs, cfg.BlockGuardEnabled)
+			cfg.FallbackDelayMs)
 	}
 
 	go prewarm(&cfg)
@@ -1422,13 +1458,6 @@ func applyDefaults(cfg *Config) {
 	if cfg.FallbackDelayMs == 0 {
 		cfg.FallbackDelayMs = 500 // T+500мс
 	}
-	if cfg.BlockGuardPollMs == 0 {
-		cfg.BlockGuardPollMs = 100
-	}
-	// Если phase_start_unix не задан — fallback на target_time
-	if cfg.PhaseStartUnix == 0 {
-		cfg.PhaseStartUnix = cfg.TargetTimeMs / 1000
-	}
 }
 
 func readLines(path string) ([]string, error) {
@@ -1481,13 +1510,6 @@ func prewarm(cfg *Config) {
 	}
 	wg.Wait()
 	log.Printf("[prewarm] opened %d × %d TCPs to OS endpoints", osPool, len(hosts))
-}
-
-func truncate(s string, n int) string {
-	if len(s) <= n {
-		return s
-	}
-	return s[:n] + "..."
 }
 
 /*
