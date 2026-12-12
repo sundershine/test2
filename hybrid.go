@@ -1,22 +1,21 @@
-// Hybrid pre-fetch + polling + block guard orchestrator.
+// Hybrid pre-fetch + polling orchestrator.
 //
 // Модель:
 //
-//	T - PrefetchLeadMs : старт 3 параллельных long-poll'а (REST + MCP + GraphQL)
+//	T - PrefetchLeadMs : старт N long-poll'ов на транспорт (REST + MCP + GraphQL)
 //	                     OS сервер держит запрос до открытия стадии и отдаёт voucher
 //	T0                 : stage открылся — voucher возвращается, prefetch WINNER
-//	parallel           : blockGuard watcher ждёт пока blockTime на RH chain >= phaseStart
 //	T + FallbackMs     : если prefetch не отдал voucher → burst polling (старый путь)
-//	voucher + guard    : → broadcast
+//	voucher ready      : → broadcast (сразу, без ожидания)
 //
 // Fallback polling — safety net если OS откажется отдавать voucher до T0.
+// Block guard НЕ используется — полагаемся на точность target_time_ms + NTP.
 
 package main
 
 import (
 	"bytes"
 	"context"
-	stdjson "encoding/json"
 	"fmt"
 	"io"
 	"log"
@@ -200,120 +199,17 @@ func prefetchVoucher(cfg *Config, minter string, keyBase int, logPrefix string) 
 	}
 }
 
-// ─── BLOCK GUARD ─────────────────────────────────────────────────────────
-//
-// Shared singleton: один goroutine опрашивает sequencer ~10 req/sec
-// и broadcast'ит релиз всем кошелькам. Было: N кошельков × 10 rps =
-// легко упираемся в rate limit sequencer'а (≈70 rps) при 7+ кошельках,
-// и тот же endpoint нужен для broadcast'а tx.
-
-var (
-	blockGuardOnce    sync.Once
-	blockGuardChan    chan struct{}
-	blockGuardErrText string
-)
-
-// blockGuardReleased возвращает канал, который закроется когда latest block.timestamp >= PhaseStart.
-// Запускает shared polling goroutine при первом вызове.
-func blockGuardReleased(cfg *Config) (<-chan struct{}, string) {
-	blockGuardOnce.Do(func() {
-		blockGuardChan = make(chan struct{})
-		go runSharedBlockGuard(cfg)
-	})
-	return blockGuardChan, blockGuardErrText
-}
-
-func runSharedBlockGuard(cfg *Config) {
-	defer close(blockGuardChan)
-
-	if cfg.PhaseStartUnix == 0 || !cfg.BlockGuardEnabled {
-		return
-	}
-
-	rpcURL := cfg.BlockGuardRPC
-	if rpcURL == "" && len(cfg.RPCURLs) > 0 {
-		rpcURL = cfg.RPCURLs[0]
-	}
-	if rpcURL == "" {
-		blockGuardErrText = "block guard: no RPC URL"
-		return
-	}
-
-	pollMs := cfg.BlockGuardPollMs
-	if pollMs == 0 {
-		pollMs = 100
-	}
-
-	// Активируем polling только за 1.5с до PhaseStart (а не с момента запуска)
-	phaseStart := time.Unix(cfg.PhaseStartUnix, 0)
-	if wait := time.Until(phaseStart.Add(-1500 * time.Millisecond)); wait > 0 {
-		time.Sleep(wait)
-	}
-
-	ctx, cancel := context.WithTimeout(context.Background(),
-		time.Duration(cfg.DeadlineMs+10000)*time.Millisecond)
-	ctx, cancel := context.WithTimeout(context.Background(),
-		time.Duration(cfg.DeadlineMs+30000)*time.Millisecond)
-	defer cancel()
-
-	target := cfg.PhaseStartUnix
-	ticker := time.NewTicker(time.Duration(pollMs) * time.Millisecond)
-	defer ticker.Stop()
-
-	payload, _ := stdjson.Marshal(map[string]interface{}{
-		"jsonrpc": "2.0",
-		"id":      1,
-		"method":  "eth_getBlockByNumber",
-		"params":  []interface{}{"latest", false},
-	})
-
-	start := time.Now()
-	log.Printf("[block-guard] shared polling start rpc=%s pollMs=%d phaseStart=%d",
-		shortRPC(rpcURL), pollMs, target)
-
-	for {
-		select {
-		case <-ctx.Done():
-			blockGuardErrText = "block guard timeout"
-			return
-		case <-ticker.C:
-			raw, err := rpcPost(ctx, cfg, rpcURL, payload)
-			if err != nil {
-				continue
-			}
-			var r struct {
-				Result struct {
-					Number    string `json:"number"`
-					Timestamp string `json:"timestamp"`
-				} `json:"result"`
-			}
-			if err := stdjson.Unmarshal(raw, &r); err != nil {
-				continue
-			}
-			tsHex := strings.TrimPrefix(r.Result.Timestamp, "0x")
-			ts, _ := new(big.Int).SetString(tsHex, 16)
-			if ts == nil {
-				continue
-			}
-			blockTime := ts.Int64()
-			if blockTime >= target {
-				blockNumHex := strings.TrimPrefix(r.Result.Number, "0x")
-				blockNum, _ := new(big.Int).SetString(blockNumHex, 16)
-				log.Printf("[block-guard] RELEASED block=%d blockTime=%d phaseStart=%d waited=%s",
-					blockNum, blockTime, target, time.Since(start))
-				return
-			}
-		}
-	}
-}
-
 // ─── HYBRID ORCHESTRATOR ─────────────────────────────────────────────────
 
 // hybridMintWallet — orchestration для одного кошелька:
-//  1. T-PrefetchLeadMs: 3 параллельных prefetch long-poll'а
-//  2. T-1s: block guard start
-//  3. T+FallbackDelayMs: burst polling fallback (если prefetch не успел)
-//  4. voucher + block guard release → broadcast
+//  1. T-PrefetchLeadMs: N параллельных prefetch long-poll'ов (REST+MCP+GQL)
+//  2. T+FallbackDelayMs: burst polling fallback (если prefetch не успел)
+//  3. voucher ready → broadcast
+//
+// NB: block guard убран. Полагаемся на точность target_time_ms + NTP
+// sync локальной машины. Если local clock drifts >100ms от sequencer time,
+// возможен revert STAGE_NOT_ACTIVE на первом блоке. Проверяй `date` vs
+// sequencer block timestamp перед дропом.
 func hybridMintWallet(cfg *Config, walletIdx int, privKey string, nonce uint64) {
 	key, err := crypto.HexToECDSA(strings.TrimPrefix(privKey, "0x"))
 	if err != nil {
@@ -395,9 +291,6 @@ func hybridMintWallet(cfg *Config, walletIdx int, privKey string, nonce uint64) 
 		voucherChan <- a
 	}()
 
-	// ── Block guard (shared, один на процесс — см. runSharedBlockGuard)
-	guardReleased, _ := blockGuardReleased(cfg)
-
 	// ── Собираем
 	deadline := target.Add(time.Duration(cfg.DeadlineMs) * time.Millisecond)
 	deadlineChan := time.After(time.Until(deadline))
@@ -419,16 +312,6 @@ func hybridMintWallet(cfg *Config, walletIdx int, privKey string, nonce uint64) 
 		if action.Value.Cmp(maxWei) > 0 {
 			log.Printf("%s ABORT: value %s > max %s", logPrefix, action.Value, maxWei)
 			return
-		}
-	}
-
-	// Ждём block guard
-	if cfg.BlockGuardEnabled && cfg.PhaseStartUnix > 0 {
-		log.Printf("%s voucher ready, waiting for block guard...", logPrefix)
-		select {
-		case <-guardReleased:
-		case <-deadlineChan:
-			log.Printf("%s block guard didn't release before deadline, broadcasting anyway", logPrefix)
 		}
 	}
 
