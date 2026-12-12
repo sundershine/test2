@@ -356,7 +356,11 @@ func dumpMCPToolSchemas(cfg *Config) {
 // initMCPSessions — параллельно инициализирует MCP сессии для всех ключей.
 // Запускается ОДИН раз на старте, до polling'а.
 func initMCPSessions(cfg *Config) {
-	if cfg.Mode != "mcp" && cfg.Mode != "both" {
+	// MCP sessions нужны для любого режима где MCP транспорт активен:
+	// polling mode = mcp|both|all; hybrid prefetch = PrefetchMcpLanes > 0
+	needMCP := cfg.Mode == "mcp" || cfg.Mode == "both" || cfg.Mode == "all" ||
+		(cfg.HybridMode && cfg.PrefetchMcpLanes > 0)
+	if !needMCP {
 		return
 	}
 	log.Printf("[mcp-init] initializing sessions for %d keys...", len(cfg.apiKeys))
@@ -912,17 +916,29 @@ func initRPCClient(cfg *Config) {
 }
 
 // rpcPost — POST к RPC endpoint'у через azuretls session.
-// Внимание: azuretls ответ приходит с уже прочитанным body — повторно читать не надо.
+// Уважает ctx: запускаем POST в горутине, bail'имся при ctx.Done().
+// (azuretls не принимает ctx в API, но после отмены мы хотя бы не блокируем
+// вызывающий goroutine и не ждём медленный ответ.)
 func rpcPost(ctx context.Context, cfg *Config, rpcURL string, payload []byte) ([]byte, error) {
-	// azuretls поддерживает context через Request struct, но для простоты
-	// полагаемся на session timeout. Fan-out отмена остальных — best effort,
-	// in-flight запросы завершатся и будут проигнорированы на уровне channel.
-	_ = ctx
-	resp, err := rpcSession.Post(rpcURL, payload)
-	if err != nil {
-		return nil, err
+	type ret struct {
+		body []byte
+		err  error
 	}
-	return resp.Body, nil
+	ch := make(chan ret, 1)
+	go func() {
+		resp, err := rpcSession.Post(rpcURL, payload)
+		if err != nil {
+			ch <- ret{nil, err}
+			return
+		}
+		ch <- ret{resp.Body, nil}
+	}()
+	select {
+	case r := <-ch:
+		return r.body, r.err
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
 }
 
 // getNonce — пытается по порядку все RPC из списка, возвращает первый успешный.
@@ -1004,35 +1020,71 @@ func rpcSendRawTx(cfg *Config, rawHex string) (string, error) {
 				results <- result{rpc: rpcURL, dt: dt, err: fmt.Errorf("%s", r.Error.Message)}
 				return
 			}
+			// Guard: RPC может вернуть {"jsonrpc":"2.0","id":1} без result и без error
+			if r.Result == "" {
+				results <- result{rpc: rpcURL, dt: dt, err: fmt.Errorf("empty result body=%s", truncate(string(raw), 200))}
+				return
+			}
 			results <- result{hash: r.Result, rpc: rpcURL, dt: dt}
 		}(rpcURL)
 	}
 
-	// Ждём первый OK, собираем все остальные для лога
-	var allResults []result
+	// Возвращаем на первом OK (не ждём медленные RPC — может быть 10с на самом медленном).
+	// Оставшиеся результаты логируем асинхронно для диагностики.
+	total := len(cfg.RPCURLs)
+	collected := 0
 	var winner *result
-	for i := 0; i < len(cfg.RPCURLs); i++ {
+	var earlyErrs []result
+	for collected < total {
 		r := <-results
-		allResults = append(allResults, r)
-		if r.err == nil && winner == nil {
+		collected++
+		if r.err == nil {
 			winner = &r
-			cancel() // отменяем остальные in-flight, если они ещё не ответили
+			cancel() // отменяем ctx для оставшихся (rpcPost нужно уважать ctx — см. fix #5)
+			// Логируем победителя + собранные ошибки сразу
+			for _, e := range earlyErrs {
+				log.Printf("[rpc] %s err=%v dt=%s", shortRPC(e.rpc), e.err, e.dt)
+			}
+			safeHash := winner.hash
+			if len(safeHash) > 12 {
+				safeHash = safeHash[:12]
+			}
+			log.Printf("[rpc] %s OK hash=%s dt=%s (winner)", shortRPC(winner.rpc), safeHash, winner.dt)
+			// Остальные ответы собираем в фоне для диагностики
+			remaining := total - collected
+			if remaining > 0 {
+				go func(n int) {
+					for i := 0; i < n; i++ {
+						rr := <-results
+						if rr.err != nil {
+							log.Printf("[rpc-late] %s err=%v dt=%s", shortRPC(rr.rpc), rr.err, rr.dt)
+						} else {
+							sh := rr.hash
+							if len(sh) > 12 {
+								sh = sh[:12]
+							}
+							log.Printf("[rpc-late] %s OK hash=%s dt=%s", shortRPC(rr.rpc), sh, rr.dt)
+						}
+					}
+				}(remaining)
+			}
+			return winner.hash, nil
 		}
+		earlyErrs = append(earlyErrs, r)
 	}
 
-	// Печатаем per-RPC timing для диагностики
-	for _, r := range allResults {
-		if r.err != nil {
-			log.Printf("[rpc] %s err=%v dt=%s", shortRPC(r.rpc), r.err, r.dt)
-		} else {
-			log.Printf("[rpc] %s OK hash=%s dt=%s", shortRPC(r.rpc), r.hash[:12], r.dt)
-		}
+	// Сюда дошли только если все RPC вернули ошибку
+	for _, r := range earlyErrs {
+		log.Printf("[rpc] %s err=%v dt=%s", shortRPC(r.rpc), r.err, r.dt)
 	}
+	return "", fmt.Errorf("all %d RPCs failed", total)
+}
 
-	if winner == nil {
-		return "", fmt.Errorf("all %d RPCs failed", len(cfg.RPCURLs))
+func truncate(s string, n int) string {
+	if len(s) <= n {
+		return s
 	}
-	return winner.hash, nil
+	return s[:n] + "..."
 }
 
 // shortRPC — короткое имя для логов (hostname из URL).
@@ -1045,31 +1097,32 @@ func shortRPC(url string) string {
 	return s
 }
 
-// prewarmRPCs — отправляет cheap eth_chainId на каждый RPC по N раз,
-// чтобы в pool осели warm keep-alive коннекты.
+// prewarmRPCs — делает 1-2 cheap eth_chainId на каждый RPC чтобы установить
+// TLS и получить warm keep-alive коннект.
 //
-// НЮАНС: sequencer.mainnet.chain.robinhood.com имеет rate limit ~70 req/sec.
-// Даже если часть prewarm запросов вернёт 429, TCP+TLS коннект уже установлен
-// и останется в pool'е как warm (rate limit application-level, не transport-level).
+// ВАЖНО (честная правда): rpcSession — ОДНА azuretls session, и Go HTTP/2
+// мультиплексирует все запросы на один host через ОДНО TCP/TLS соединение.
+// Поэтому запуск 50 параллельных prewarm запросов НЕ открывает 50 TCPs —
+// открывает один, остальные запросы идут streams'ами через него.
 //
-// Между запросами делаем маленький jitter (0-5мс) чтобы НЕ пулять burst'ом
-// — это снижает процент 429 при агрессивном prewarm_count.
+// Для broadcast'а (1 tx per wallet, разбросано по времени) этого полностью
+// достаточно: HTTP/2 mux быстрее чем HTTP/1.1 pool. Больше ничего не даёт.
+//
+// Если хочется N реальных TCP коннектов на sequencer (например чтобы обойти
+// per-connection rate limit), нужно N отдельных azuretls.Session или
+// ForceHTTP/1 — это отдельная задача.
 func prewarmRPCs(cfg *Config) {
 	if len(cfg.RPCURLs) == 0 {
 		return
 	}
-	// Auto-sizing: broadcast нагрузка разреженная (1 per wallet, разбросано),
-	// HTTP/2 мультиплексирует — поэтому не нужно 1:1. Формула: wallets/3.
-	// Override через config: rpc_prewarm_count.
+	// 2 запроса достаточно: первый открывает TCP+TLS, второй подтверждает keep-alive.
+	// Больше — только бесполезный расход sequencer rate limit (~70 rps).
 	n := cfg.RPCPrewarmCount
 	if n == 0 {
-		n = len(cfg.privKeys) / 3
-		if n < 10 {
-			n = 10 // минимум, даже на 1 кошельке
-		}
-		if n > 100 {
-			n = 100 // максимум — больше не нужно (HTTP/2 mux) и rate limit sequencer'а
-		}
+		n = 2
+	}
+	if n > 10 {
+		n = 10
 	}
 	payload, _ := json.Marshal(map[string]interface{}{
 		"jsonrpc": "2.0", "method": "eth_chainId", "params": []interface{}{}, "id": 1,
@@ -1080,9 +1133,7 @@ func prewarmRPCs(cfg *Config) {
 			wg.Add(1)
 			go func(url string, idx int) {
 				defer wg.Done()
-				// Stagger — рассыпаем во времени чтоб rate limiter sequencer'а не словил burst.
-				// 0-5мс jitter per request = N запросов за ~5мс, всё ещё быстро.
-				time.Sleep(time.Duration(idx%5) * time.Millisecond)
+				time.Sleep(time.Duration(idx*20) * time.Millisecond) // sequential, не burst
 				ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 				defer cancel()
 				rpcPost(ctx, cfg, url, payload)
@@ -1090,7 +1141,8 @@ func prewarmRPCs(cfg *Config) {
 		}
 	}
 	wg.Wait()
-	log.Printf("[rpc-prewarm] %d connections × %d RPCs opened (staggered)", n, len(cfg.RPCURLs))
+	log.Printf("[rpc-prewarm] 1 warm HTTP/2 conn per RPC established (×%d RPCs, %d probe req each)",
+		len(cfg.RPCURLs), n)
 }
 
 // ─── WALLET LOOP ────────────────────────────────────────────────────────
