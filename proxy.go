@@ -64,10 +64,11 @@ func initGraphQLProxies(cfg *Config) {
 }
 
 // pickGQLClient — случайный выбор клиента для GraphQL запроса.
-// Возвращает default httpClient если пул пуст.
+// Если прокси-пул не настроен — берём из osClients (round-robin,
+// каждый клиент = свой TCP к gql.opensea.io), не из singleton httpClient.
 func pickGQLClient() *http.Client {
 	if len(gqlProxyClients) == 0 {
-		return httpClient
+		return pickHTTPClient()
 	}
 	return gqlProxyClients[mrand.Intn(len(gqlProxyClients))]
 }
