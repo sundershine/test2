@@ -60,7 +60,8 @@ type Config struct {
 	// ─── ЦЕПОЧКА ────────────────────────────────────────────────
 	RPCURL          string   `yaml:"rpc_url"`           // legacy: один RPC (используется если rpc_urls пустой)
 	RPCURLs         []string `yaml:"rpc_urls"`          // список RPC для fan-out broadcast'а, первый OK забирает
-	RPCPrewarmCount int      `yaml:"rpc_prewarm_count"` // сколько параллельных cheap-запросов на каждый RPC для прогрева (default 10)
+	RPCPrewarmCount int      `yaml:"rpc_prewarm_count"` // probe req per сессия per RPC для прогрева (default 2)
+	RPCPoolSize     int      `yaml:"rpc_pool_size"`     // кол-во независимых azuretls сессий = кол-во реальных TCP коннектов на RPC (default auto: wallets/4, min 4, max 16)
 	ChainID         int64    `yaml:"chain_id"`
 
 	// ─── ФАЙЛЫ ──────────────────────────────────────────────────
@@ -886,47 +887,79 @@ func fetchAllNonces(cfg *Config) map[string]uint64 {
 	return nonces
 }
 
-// rpcSession — отдельный клиент для RPC-запросов. Использует azuretls-client
-// (та же библиотека что у зайпера) с Chrome JA3 profile → TLS handshake
-// байт-в-байт как реальный Chrome. Rh-rpc.zyper.app видит нас как обычный
-// браузерный клиент, не отличает от самого зайпера.
-var rpcSession *tls_client.Session
+// rpcSessions — ПУЛ azuretls сессий для RPC-запросов. Каждая сессия держит
+// СВОЙ transport/connection pool, поэтому N сессий = N независимых TCP+TLS
+// коннектов к sequencer'у (HTTP/2 мультиплексирует только в рамках одной
+// сессии, не между ними).
+//
+// Зачем: sequencer.mainnet.chain.robinhood.com имеет per-connection ratelimit
+// и per-connection flow control на HTTP/2 streams. Несколько параллельных
+// broadcast'ов из разных кошельков на один shared коннект могут упереться
+// в HTTP/2 SETTINGS_MAX_CONCURRENT_STREAMS или head-of-line блокировку.
+// N сессий размазывают нагрузку по N независимым коннектам.
+//
+// Round-robin через atomic counter: лёгкий, не требует lock.
+var (
+	rpcSessions    []*tls_client.Session
+	rpcSessionIdx  atomic.Uint64
+)
 
-// initRPCClient — создаёт rpcSession с Chrome TLS fingerprint.
-// Keep-alive и connection pool azuretls держит сам.
+// initRPCClient — создаёт pool из RPCPoolSize сессий с Chrome TLS fingerprint.
+// Keep-alive и connection pool azuretls держит сам (per-session).
 func initRPCClient(cfg *Config) {
-	rpcSession = tls_client.NewSession()
-	rpcSession.Browser = tls_client.Chrome
-	// Timeouts
-	rpcSession.SetTimeout(time.Duration(cfg.RPCTimeoutMs) * time.Millisecond)
-	// Chrome-подобные headers добавляются автоматически по profile'у.
-	// Можем переопределить/дополнить:
-	rpcSession.OrderedHeaders = tls_client.OrderedHeaders{
-		{"content-type", "application/json"},
-		{"accept", "*/*"},
-		{"accept-language", "en-US,en;q=0.9"},
-		{"accept-encoding", "gzip, deflate, br"},
-		{"sec-ch-ua", `"Chromium";v="131", "Not_A Brand";v="24", "Google Chrome";v="131"`},
-		{"sec-ch-ua-mobile", "?0"},
-		{"sec-ch-ua-platform", `"Windows"`},
-		{"sec-fetch-dest", "empty"},
-		{"sec-fetch-mode", "cors"},
-		{"sec-fetch-site", "same-origin"},
+	poolSize := cfg.RPCPoolSize
+	if poolSize == 0 {
+		// Auto: по одной сессии на каждые 4 кошелька, минимум 4, максимум 16.
+		// Больше 16 — упираемся в rate limit самого sequencer'а (~70 rps).
+		poolSize = len(cfg.privKeys) / 4
+		if poolSize < 4 {
+			poolSize = 4
+		}
+		if poolSize > 16 {
+			poolSize = 16
+		}
 	}
+
+	rpcSessions = make([]*tls_client.Session, poolSize)
+	for i := 0; i < poolSize; i++ {
+		s := tls_client.NewSession()
+		s.Browser = tls_client.Chrome
+		s.SetTimeout(time.Duration(cfg.RPCTimeoutMs) * time.Millisecond)
+		s.OrderedHeaders = tls_client.OrderedHeaders{
+			{"content-type", "application/json"},
+			{"accept", "*/*"},
+			{"accept-language", "en-US,en;q=0.9"},
+			{"accept-encoding", "gzip, deflate, br"},
+			{"sec-ch-ua", `"Chromium";v="131", "Not_A Brand";v="24", "Google Chrome";v="131"`},
+			{"sec-ch-ua-mobile", "?0"},
+			{"sec-ch-ua-platform", `"Windows"`},
+			{"sec-fetch-dest", "empty"},
+			{"sec-fetch-mode", "cors"},
+			{"sec-fetch-site", "same-origin"},
+		}
+		rpcSessions[i] = s
+	}
+	log.Printf("[rpc] session pool: %d independent azuretls sessions (= %d TCP per RPC)",
+		poolSize, poolSize)
 }
 
-// rpcPost — POST к RPC endpoint'у через azuretls session.
+// pickRPCSession — round-robin selector. Lock-free через atomic.
+func pickRPCSession() *tls_client.Session {
+	n := rpcSessionIdx.Add(1) - 1
+	return rpcSessions[n%uint64(len(rpcSessions))]
+}
+
+// rpcPost — POST к RPC endpoint'у через одну из сессий пула (round-robin).
 // Уважает ctx: запускаем POST в горутине, bail'имся при ctx.Done().
-// (azuretls не принимает ctx в API, но после отмены мы хотя бы не блокируем
-// вызывающий goroutine и не ждём медленный ответ.)
 func rpcPost(ctx context.Context, cfg *Config, rpcURL string, payload []byte) ([]byte, error) {
 	type ret struct {
 		body []byte
 		err  error
 	}
 	ch := make(chan ret, 1)
+	session := pickRPCSession()
 	go func() {
-		resp, err := rpcSession.Post(rpcURL, payload)
+		resp, err := session.Post(rpcURL, payload)
 		if err != nil {
 			ch <- ret{nil, err}
 			return
@@ -1097,26 +1130,19 @@ func shortRPC(url string) string {
 	return s
 }
 
-// prewarmRPCs — делает 1-2 cheap eth_chainId на каждый RPC чтобы установить
-// TLS и получить warm keep-alive коннект.
+// prewarmRPCs — прогревает КАЖДУЮ сессию из пула отдельно, чтобы на каждой
+// установился свой TCP+TLS к каждому RPC.
 //
-// ВАЖНО (честная правда): rpcSession — ОДНА azuretls session, и Go HTTP/2
-// мультиплексирует все запросы на один host через ОДНО TCP/TLS соединение.
-// Поэтому запуск 50 параллельных prewarm запросов НЕ открывает 50 TCPs —
-// открывает один, остальные запросы идут streams'ами через него.
+// Round-robin через pickRPCSession сам по себе не прогреет все сессии равномерно,
+// поэтому здесь явно итерируем по rpcSessions и бьём cheap eth_chainId напрямую
+// через каждую (минуя round-robin). Результат: pool_size × len(RPCs) warm conn'ов.
 //
-// Для broadcast'а (1 tx per wallet, разбросано по времени) этого полностью
-// достаточно: HTTP/2 mux быстрее чем HTTP/1.1 pool. Больше ничего не даёт.
-//
-// Если хочется N реальных TCP коннектов на sequencer (например чтобы обойти
-// per-connection rate limit), нужно N отдельных azuretls.Session или
-// ForceHTTP/1 — это отдельная задача.
+// RPCPrewarmCount — сколько probe запросов на сессию на RPC (default 2:
+// первый ставит TCP+TLS, второй подтверждает keep-alive).
 func prewarmRPCs(cfg *Config) {
-	if len(cfg.RPCURLs) == 0 {
+	if len(cfg.RPCURLs) == 0 || len(rpcSessions) == 0 {
 		return
 	}
-	// 2 запроса достаточно: первый открывает TCP+TLS, второй подтверждает keep-alive.
-	// Больше — только бесполезный расход sequencer rate limit (~70 rps).
 	n := cfg.RPCPrewarmCount
 	if n == 0 {
 		n = 2
@@ -1127,22 +1153,25 @@ func prewarmRPCs(cfg *Config) {
 	payload, _ := json.Marshal(map[string]interface{}{
 		"jsonrpc": "2.0", "method": "eth_chainId", "params": []interface{}{}, "id": 1,
 	})
+
 	var wg sync.WaitGroup
-	for _, rpcURL := range cfg.RPCURLs {
-		for i := 0; i < n; i++ {
-			wg.Add(1)
-			go func(url string, idx int) {
-				defer wg.Done()
-				time.Sleep(time.Duration(idx*20) * time.Millisecond) // sequential, не burst
-				ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-				defer cancel()
-				rpcPost(ctx, cfg, url, payload)
-			}(rpcURL, i)
+	for sessionIdx, session := range rpcSessions {
+		for _, rpcURL := range cfg.RPCURLs {
+			for i := 0; i < n; i++ {
+				wg.Add(1)
+				go func(s *tls_client.Session, url string, sIdx, probe int) {
+					defer wg.Done()
+					// Stagger: разные сессии × разные probe'ы — чтобы не словить burst rate limit
+					time.Sleep(time.Duration((sIdx*5+probe*15)%100) * time.Millisecond)
+					_, _ = s.Post(url, payload)
+				}(session, rpcURL, sessionIdx, i)
+			}
 		}
 	}
 	wg.Wait()
-	log.Printf("[rpc-prewarm] 1 warm HTTP/2 conn per RPC established (×%d RPCs, %d probe req each)",
-		len(cfg.RPCURLs), n)
+	totalConns := len(rpcSessions) * len(cfg.RPCURLs)
+	log.Printf("[rpc-prewarm] %d warm HTTP/2 conns established (%d sessions × %d RPCs, %d probes each)",
+		totalConns, len(rpcSessions), len(cfg.RPCURLs), n)
 }
 
 // ─── WALLET LOOP ────────────────────────────────────────────────────────
@@ -1370,7 +1399,7 @@ func applyDefaults(cfg *Config) {
 		cfg.RPCURLs = []string{cfg.RPCURL}
 	}
 	if cfg.RPCPrewarmCount == 0 {
-		cfg.RPCPrewarmCount = 10
+		cfg.RPCPrewarmCount = 2 // 2 probe per сессия per RPC (достаточно для TCP+keep-alive)
 	}
 
 	// Hybrid defaults
