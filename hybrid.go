@@ -201,13 +201,33 @@ func prefetchVoucher(cfg *Config, minter string, keyBase int, logPrefix string) 
 }
 
 // ─── BLOCK GUARD ─────────────────────────────────────────────────────────
+//
+// Shared singleton: один goroutine опрашивает sequencer ~10 req/sec
+// и broadcast'ит релиз всем кошелькам. Было: N кошельков × 10 rps =
+// легко упираемся в rate limit sequencer'а (≈70 rps) при 7+ кошельках,
+// и тот же endpoint нужен для broadcast'а tx.
 
-// blockGuardWait — polling eth_getBlockByNumber на RH chain, ждёт пока
-// latest block.timestamp >= PhaseStartUnix. Это гарантирует что на блоке
-// stage окно уже активно и контракт не отдаст STAGE_NOT_ACTIVE.
-func blockGuardWait(cfg *Config, logPrefix string) error {
+var (
+	blockGuardOnce    sync.Once
+	blockGuardChan    chan struct{}
+	blockGuardErrText string
+)
+
+// blockGuardReleased возвращает канал, который закроется когда latest block.timestamp >= PhaseStart.
+// Запускает shared polling goroutine при первом вызове.
+func blockGuardReleased(cfg *Config) (<-chan struct{}, string) {
+	blockGuardOnce.Do(func() {
+		blockGuardChan = make(chan struct{})
+		go runSharedBlockGuard(cfg)
+	})
+	return blockGuardChan, blockGuardErrText
+}
+
+func runSharedBlockGuard(cfg *Config) {
+	defer close(blockGuardChan)
+
 	if cfg.PhaseStartUnix == 0 || !cfg.BlockGuardEnabled {
-		return nil
+		return
 	}
 
 	rpcURL := cfg.BlockGuardRPC
@@ -215,7 +235,8 @@ func blockGuardWait(cfg *Config, logPrefix string) error {
 		rpcURL = cfg.RPCURLs[0]
 	}
 	if rpcURL == "" {
-		return fmt.Errorf("block guard: no RPC URL")
+		blockGuardErrText = "block guard: no RPC URL"
+		return
 	}
 
 	pollMs := cfg.BlockGuardPollMs
@@ -223,8 +244,16 @@ func blockGuardWait(cfg *Config, logPrefix string) error {
 		pollMs = 100
 	}
 
+	// Активируем polling только за 1.5с до PhaseStart (а не с момента запуска)
+	phaseStart := time.Unix(cfg.PhaseStartUnix, 0)
+	if wait := time.Until(phaseStart.Add(-1500 * time.Millisecond)); wait > 0 {
+		time.Sleep(wait)
+	}
+
 	ctx, cancel := context.WithTimeout(context.Background(),
 		time.Duration(cfg.DeadlineMs+10000)*time.Millisecond)
+	ctx, cancel := context.WithTimeout(context.Background(),
+		time.Duration(cfg.DeadlineMs+30000)*time.Millisecond)
 	defer cancel()
 
 	target := cfg.PhaseStartUnix
@@ -239,10 +268,14 @@ func blockGuardWait(cfg *Config, logPrefix string) error {
 	})
 
 	start := time.Now()
+	log.Printf("[block-guard] shared polling start rpc=%s pollMs=%d phaseStart=%d",
+		shortRPC(rpcURL), pollMs, target)
+
 	for {
 		select {
 		case <-ctx.Done():
-			return fmt.Errorf("block guard timeout")
+			blockGuardErrText = "block guard timeout"
+			return
 		case <-ticker.C:
 			raw, err := rpcPost(ctx, cfg, rpcURL, payload)
 			if err != nil {
@@ -266,9 +299,9 @@ func blockGuardWait(cfg *Config, logPrefix string) error {
 			if blockTime >= target {
 				blockNumHex := strings.TrimPrefix(r.Result.Number, "0x")
 				blockNum, _ := new(big.Int).SetString(blockNumHex, 16)
-				log.Printf("%s block guard RELEASED block=%d blockTime=%d phaseStart=%d waited=%s",
-					logPrefix, blockNum, blockTime, target, time.Since(start))
-				return nil
+				log.Printf("[block-guard] RELEASED block=%d blockTime=%d phaseStart=%d waited=%s",
+					blockNum, blockTime, target, time.Since(start))
+				return
 			}
 		}
 	}
@@ -312,7 +345,10 @@ func hybridMintWallet(cfg *Config, walletIdx int, privKey string, nonce uint64) 
 	keyBase := walletIdx * (maxTicks*totalBurstPerTick + prefetchReserve)
 
 	// ── Prefetch
-	voucherChan := make(chan *MintAction, 1)
+	// voucherChan — буфер=2: prefetch + fallback могут оба успеть положить,
+	// но потребитель читает только первый (select на одном <-voucherChan).
+	voucherChan := make(chan *MintAction, 2)
+	prefetchDone := make(chan *MintAction, 1) // отдельный сигнал "prefetch вернулся с ваучером"
 	prefetchStartAt := target.Add(-time.Duration(cfg.PrefetchLeadMs) * time.Millisecond)
 	go func() {
 		if wait := time.Until(prefetchStartAt); wait > 0 {
@@ -321,25 +357,33 @@ func hybridMintWallet(cfg *Config, walletIdx int, privKey string, nonce uint64) 
 		a, err := prefetchVoucher(cfg, minter, keyBase, logPrefix)
 		if err != nil {
 			log.Printf("%s prefetch failed: %v", logPrefix, err)
+			close(prefetchDone) // сигнал fallback'у что prefetch сдох, можно начинать
 			return
 		}
-		select {
-		case voucherChan <- a:
-		default:
-		}
+		prefetchDone <- a
+		close(prefetchDone)
+		voucherChan <- a
 	}()
 
-	// ── Fallback polling (burst, old behavior)
+	// ── Fallback polling (burst)
+	// Запускается только если prefetch НЕ вернул ваучер к T+FallbackDelayMs.
+	// Проверка через prefetchDone (отдельный сигнал), не через voucherChan —
+	// иначе была гонка: fallback мог "украсть" ваучер у основного select'а.
 	go func() {
 		fallbackAt := target.Add(time.Duration(cfg.FallbackDelayMs) * time.Millisecond)
 		if wait := time.Until(fallbackAt); wait > 0 {
 			time.Sleep(wait)
 		}
-		// Проверяем — не отдал ли prefetch уже voucher
+		// Prefetch уже вернулся с ваучером?
 		select {
-		case <-voucherChan:
-			return
+		case a, ok := <-prefetchDone:
+			if ok && a != nil {
+				// Prefetch победил — fallback не нужен
+				return
+			}
+			// prefetchDone закрыт без значения = prefetch сдох, начинаем fallback
 		default:
+			// Prefetch ещё крутится — тоже начинаем fallback (параллельно)
 		}
 		log.Printf("%s fallback polling start (prefetch no voucher by T+%dms)",
 			logPrefix, cfg.FallbackDelayMs)
@@ -348,24 +392,11 @@ func hybridMintWallet(cfg *Config, walletIdx int, privKey string, nonce uint64) 
 			log.Printf("%s fallback poll failed: %v", logPrefix, err)
 			return
 		}
-		select {
-		case voucherChan <- a:
-		default:
-		}
+		voucherChan <- a
 	}()
 
-	// ── Block guard
-	guardReleased := make(chan struct{})
-	go func() {
-		earlyGuard := target.Add(-1 * time.Second)
-		if wait := time.Until(earlyGuard); wait > 0 {
-			time.Sleep(wait)
-		}
-		if err := blockGuardWait(cfg, logPrefix); err != nil {
-			log.Printf("%s block guard FAIL: %v (proceeding anyway)", logPrefix, err)
-		}
-		close(guardReleased)
-	}()
+	// ── Block guard (shared, один на процесс — см. runSharedBlockGuard)
+	guardReleased, _ := blockGuardReleased(cfg)
 
 	// ── Собираем
 	deadline := target.Add(time.Duration(cfg.DeadlineMs) * time.Millisecond)
