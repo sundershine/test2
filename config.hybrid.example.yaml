@@ -1,0 +1,71 @@
+# ──────────────────────────────────────────────────────────────────
+# Hybrid mode config (pre-fetch + polling fallback + block guard)
+# ──────────────────────────────────────────────────────────────────
+
+# ЦЕЛЬ
+slug: "perpsquad"
+target_time_ms: 1797110400000        # unix_s × 1000
+quantity: 1
+
+# HYBRID MODE
+hybrid_mode: true
+prefetch_lead_ms: 5000               # фаерим prefetch за 5с до T0
+prefetch_hold_ms: 2000               # держим prefetch'и до T+2с
+
+# Prefetch lanes per transport.
+# 1,1,1 = normal mode (3 lanes total) — как zyper normal
+# 10,10,10 = hedge mode (30 lanes total) — для congested drops
+prefetch_rest_lanes: 1
+prefetch_mcp_lanes: 1
+prefetch_gql_lanes: 1
+
+# Fallback polling если prefetch не отдал voucher
+fallback_delay_ms: 500
+
+# BLOCK GUARD (ждёт пока blockTime на chain >= phase_start)
+phase_start_unix: 1797110400         # = target_time_ms / 1000
+block_guard_enabled: true
+block_guard_rpc: ""                  # default: первый из rpc_urls
+block_guard_poll_ms: 100
+
+# PROXIES (только для GraphQL lane, как zyper)
+# Форматы: ip:port или ip:port:user:pass или http://user:pass@ip:port
+proxy_file: ""                       # пустой = без прокси (direct)
+
+# RPC для broadcast (fan-out)
+rpc_urls:
+  - "https://sequencer.mainnet.chain.robinhood.com"
+  - "https://rh-rpc.zyper.app"
+  - "https://lb.drpc.live/robinhood/<your_key>"
+chain_id: 4663
+
+# FILES
+keys_file: keys.txt
+wallets_file: wallets.txt
+log_file: run.log
+
+# ─── POLLING (fallback и legacy mode) ────────────────────────────
+# mode: rest | mcp | gql | both (rest+mcp) | all (rest+mcp+gql)
+mode: all
+rest_burst: 15                        # лейны REST на tick (fallback polling)
+mcp_burst: 15                         # лейны MCP на tick
+gql_burst: 5                          # лейны GQL на tick (меньше, т.к. ходит через прокси)
+poll_interval_ms: 20
+prefire_offset_ms: -300
+deadline_ms: 3000
+
+# HTTP
+# Должен быть ≥ prefetch_lead + prefetch_hold + buffer
+http_timeout_ms: 12000
+max_idle_conns: 2000
+idle_conn_timeout_sec: 90
+rpc_timeout_ms: 10000
+
+# TX
+max_fee_gwei: 0.5
+tip_gwei: 0.05
+gas_limit: 250000
+max_price_eth: 0.005
+
+# DEBUG
+log_body_chars: 2000
