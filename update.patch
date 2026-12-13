@@ -1,0 +1,325 @@
+diff --git a/config.hybrid.example.yaml b/config.hybrid.example.yaml
+index a6b7e4a..98c846d 100644
+--- a/config.hybrid.example.yaml
++++ b/config.hybrid.example.yaml
+@@ -20,7 +20,7 @@ prefetch_mcp_lanes: 1
+ prefetch_gql_lanes: 1
+ 
+ # Fallback polling если prefetch не отдал voucher
+-fallback_delay_ms: 500
++fallback_delay_ms: 500               # может быть отрицательным (= prefire_offset_ms): polling параллельно с prefetch
+ 
+ # PROXIES (только для GraphQL lane, как zyper)
+ # Форматы: ip:port или ip:port:user:pass или http://user:pass@ip:port
+diff --git a/hybrid.go b/hybrid.go
+index 96b3d0b..932fa7a 100644
+--- a/hybrid.go
++++ b/hybrid.go
+@@ -113,10 +113,10 @@ func fetchGraphQL(ctx context.Context, cfg *Config, apiKey, minter string) (*Min
+ // Normal mode: 1+1+1 = 3 lanes. Hedge: 10+10+10 = 30 lanes.
+ //
+ // Таймаут = от вызова до T0 + PrefetchHoldMs. Первый valid voucher забирает race.
+-func prefetchVoucher(cfg *Config, minter string, keyBase int, logPrefix string) (*MintAction, error) {
++func prefetchVoucher(parent context.Context, cfg *Config, minter string, keyBase int, logPrefix string) (*MintAction, error) {
+ 	target := time.UnixMilli(cfg.TargetTimeMs)
+ 	deadline := target.Add(time.Duration(cfg.PrefetchHoldMs) * time.Millisecond)
+-	ctx, cancel := context.WithDeadline(context.Background(), deadline)
++	ctx, cancel := context.WithDeadline(parent, deadline)
+ 	defer cancel()
+ 
+ 	// План: {transport: N_lanes}
+@@ -172,10 +172,10 @@ func prefetchVoucher(cfg *Config, minter string, keyBase int, logPrefix string)
+ 				}
+ 				a.KeyIdx = keyIdx
+ 				a.TickIdx = -1 // маркер: prefetch, не polling
++				winner <- a
+ 				log.Printf("%s prefetch %s lane=%d key=%d OK %s value=%s startDelta=%s",
+ 					logPrefix, transport, laneIdx, keyIdx, a.Elapsed, a.Value,
+ 					time.Until(target).Round(time.Millisecond))
+-				winner <- a
+ 			}(p.transport, apiKey, keyIdx, j)
+ 		}
+ 	}
+@@ -184,9 +184,9 @@ func prefetchVoucher(cfg *Config, minter string, keyBase int, logPrefix string)
+ 	for {
+ 		select {
+ 		case a := <-winner:
++			cancel()
+ 			log.Printf("%s prefetch WINNER %s key=%d elapsed-from-launch=%s",
+ 				logPrefix, a.Source, a.KeyIdx, time.Since(launchedAt))
+-			cancel()
+ 			return a, nil
+ 		case <-errs:
+ 			errCount++
+@@ -244,48 +244,54 @@ func hybridMintWallet(cfg *Config, walletIdx int, privKey string, nonce uint64)
+ 	// voucherChan — буфер=2: prefetch + fallback могут оба успеть положить,
+ 	// но потребитель читает только первый (select на одном <-voucherChan).
+ 	voucherChan := make(chan *MintAction, 2)
+-	prefetchDone := make(chan *MintAction, 1) // отдельный сигнал "prefetch вернулся с ваучером"
++	prefetchDead := make(chan struct{}) // закрывается если prefetch умер без ваучера
++	// Общий ctx: первый ваучер (prefetch или polling) гасит вторую ветку.
++	ctx, cancelAll := context.WithCancel(context.Background())
++	defer cancelAll()
++
+ 	prefetchStartAt := target.Add(-time.Duration(cfg.PrefetchLeadMs) * time.Millisecond)
+ 	go func() {
+ 		if wait := time.Until(prefetchStartAt); wait > 0 {
+ 			time.Sleep(wait)
+ 		}
+-		a, err := prefetchVoucher(cfg, minter, keyBase, logPrefix)
++		a, err := prefetchVoucher(ctx, cfg, minter, keyBase, logPrefix)
+ 		if err != nil {
+-			log.Printf("%s prefetch failed: %v", logPrefix, err)
+-			close(prefetchDone) // сигнал fallback'у что prefetch сдох, можно начинать
++			if ctx.Err() == nil {
++				log.Printf("%s prefetch failed: %v", logPrefix, err)
++			}
++			close(prefetchDead)
+ 			return
+ 		}
+-		prefetchDone <- a
+-		close(prefetchDone)
+ 		voucherChan <- a
+ 	}()
+ 
+-	// ── Fallback polling (burst)
+-	// Запускается только если prefetch НЕ вернул ваучер к T+FallbackDelayMs.
+-	// Проверка через prefetchDone (отдельный сигнал), не через voucherChan —
+-	// иначе была гонка: fallback мог "украсть" ваучер у основного select'а.
++	// ── Burst polling
++	// Стартует в T+FallbackDelayMs ИЛИ сразу как prefetch умер — что раньше.
++	// fallback_delay_ms может быть отрицательным (напр. = prefire_offset_ms):
++	// тогда polling идёт параллельно с prefetch'ем с самого начала.
++	// pollForVoucher сам не начнёт раньше T+prefire_offset_ms.
+ 	go func() {
+ 		fallbackAt := target.Add(time.Duration(cfg.FallbackDelayMs) * time.Millisecond)
+ 		if wait := time.Until(fallbackAt); wait > 0 {
+-			time.Sleep(wait)
+-		}
+-		// Prefetch уже вернулся с ваучером?
+-		select {
+-		case a, ok := <-prefetchDone:
+-			if ok && a != nil {
+-				// Prefetch победил — fallback не нужен
++			t := time.NewTimer(wait)
++			select {
++			case <-t.C:
++			case <-prefetchDead:
++				t.Stop()
++			case <-ctx.Done():
++				t.Stop()
+ 				return
+ 			}
+-			// prefetchDone закрыт без значения = prefetch сдох, начинаем fallback
+-		default:
+-			// Prefetch ещё крутится — тоже начинаем fallback (параллельно)
+ 		}
+-		log.Printf("%s fallback polling start (prefetch no voucher by T+%dms)",
+-			logPrefix, cfg.FallbackDelayMs)
+-		a, err := pollForVoucher(cfg, minter, keyBase+prefetchReserve, logPrefix)
++		if ctx.Err() != nil {
++			return
++		}
++		log.Printf("%s burst polling start (T%+dms)", logPrefix, time.Since(target).Milliseconds())
++		a, err := pollForVoucher(ctx, cfg, minter, keyBase+prefetchReserve, logPrefix)
+ 		if err != nil {
+-			log.Printf("%s fallback poll failed: %v", logPrefix, err)
++			if ctx.Err() == nil {
++				log.Printf("%s fallback poll failed: %v", logPrefix, err)
++			}
+ 			return
+ 		}
+ 		voucherChan <- a
+@@ -299,6 +305,7 @@ func hybridMintWallet(cfg *Config, walletIdx int, privKey string, nonce uint64)
+ 	select {
+ 	case a := <-voucherChan:
+ 		action = a
++		cancelAll() // гасим вторую ветку — не жжём ключи и не шумим в логе
+ 	case <-deadlineChan:
+ 		log.Printf("%s FAIL: no voucher before deadline", logPrefix)
+ 		return
+diff --git a/main.go b/main.go
+index 14fcc19..9dd7243 100644
+--- a/main.go
++++ b/main.go
+@@ -688,8 +688,8 @@ func parseMintAction(toStr, valueStr, dataStr string) (*MintAction, error) {
+ // pollForVoucher — для одного кошелька: тикер, burst'ы, race между всеми запросами.
+ // keyBase — стартовый индекс в пуле ключей (разные кошельки — разные отсеки пула).
+ // Возвращает первый valid voucher или timeout.
+-func pollForVoucher(cfg *Config, minter string, keyBase int, logPrefix string) (*MintAction, error) {
+-	ctx, cancel := context.WithCancel(context.Background())
++func pollForVoucher(parent context.Context, cfg *Config, minter string, keyBase int, logPrefix string) (*MintAction, error) {
++	ctx, cancel := context.WithCancel(parent)
+ 	defer cancel()
+ 
+ 	winner := make(chan *MintAction, 1)
+@@ -729,6 +729,8 @@ func pollForVoucher(cfg *Config, minter string, keyBase int, logPrefix string) (
+ 		case <-deadlineChan:
+ 			cancel()
+ 			return nil, fmt.Errorf("deadline exceeded")
++		case <-ctx.Done():
++			return nil, ctx.Err()
+ 		}
+ 	}
+ }
+@@ -745,7 +747,20 @@ func fireBurst(ctx context.Context, cfg *Config, minter string, keyBase int,
+ 	restBurst, mcpBurst, gqlBurst := effectiveBursts(cfg)
+ 	totalBurst := restBurst + mcpBurst + gqlBurst
+ 
+-	fire := func(endpoint string, keyIdx int) {
++	// Лейны размазаны внутри tick'а: i-й из n лейнов транспорта стартует через
++	// interval×(i+phase)/n. Те же запросы, но стадию сэмплим каждые interval/n,
++	// а не раз в interval. phase разводит транспорты между собой.
++	interval := time.Duration(cfg.PollIntervalMs) * time.Millisecond
++	fire := func(endpoint string, keyIdx int, delay time.Duration) {
++		if delay > 0 {
++			t := time.NewTimer(delay)
++			select {
++			case <-t.C:
++			case <-ctx.Done():
++				t.Stop()
++				return
++			}
++		}
+ 		apiKey := cfg.apiKeys[keyIdx%len(cfg.apiKeys)]
+ 		var a *MintAction
+ 		var err error
+@@ -765,29 +780,26 @@ func fireBurst(ctx context.Context, cfg *Config, minter string, keyBase int,
+ 		}
+ 		a.KeyIdx = keyIdx
+ 		a.TickIdx = tick
+-		log.Printf("%s tick%d %s key=%d OK %s value=%s", logPrefix, tick, endpoint, keyIdx, a.Elapsed, a.Value)
+ 		select {
+ 		case winner <- a:
+ 		default:
+ 		}
++		log.Printf("%s tick%d %s key=%d OK %s value=%s", logPrefix, tick, endpoint, keyIdx, a.Elapsed, a.Value)
+ 	}
+ 
+ 	// Ключи этого tick'а: [burstBase, burstBase+totalBurst)
+ 	burstBase := keyBase + tick*totalBurst
+-	if restBurst > 0 {
+-		for i := 0; i < restBurst; i++ {
+-			go fire("rest", burstBase+i)
+-		}
++	offset := func(i, n int, phase float64) time.Duration {
++		return time.Duration(float64(interval) * (float64(i) + phase) / float64(n))
+ 	}
+-	if mcpBurst > 0 {
+-		for i := 0; i < mcpBurst; i++ {
+-			go fire("mcp", burstBase+restBurst+i)
+-		}
++	for i := 0; i < restBurst; i++ {
++		go fire("rest", burstBase+i, offset(i, restBurst, 0))
+ 	}
+-	if gqlBurst > 0 {
+-		for i := 0; i < gqlBurst; i++ {
+-			go fire("gql", burstBase+restBurst+mcpBurst+i)
+-		}
++	for i := 0; i < mcpBurst; i++ {
++		go fire("mcp", burstBase+restBurst+i, offset(i, mcpBurst, 0.5))
++	}
++	for i := 0; i < gqlBurst; i++ {
++		go fire("gql", burstBase+restBurst+mcpBurst+i, offset(i, gqlBurst, 0.25))
+ 	}
+ }
+ 
+@@ -1234,7 +1246,7 @@ func mintWallet(cfg *Config, walletIdx int, privKey string, nonce uint64) {
+ 	totalBurstPerTick := restBurst + mcpBurst + gqlBurst
+ 	keyBase := walletIdx * maxTicks * totalBurstPerTick
+ 
+-	action, err := pollForVoucher(cfg, minter, keyBase, logPrefix)
++	action, err := pollForVoucher(context.Background(), cfg, minter, keyBase, logPrefix)
+ 	if err != nil {
+ 		log.Printf("%s FAIL: %v", logPrefix, err)
+ 		return
+@@ -1261,6 +1273,53 @@ func mintWallet(cfg *Config, walletIdx int, privKey string, nonce uint64) {
+ 	log.Printf("%s SENT hash=%s broadcast=%s", logPrefix, hash, bcDt)
+ }
+ 
++// ─── ASYNC LOG ──────────────────────────────────────────────────────────
++
++// asyncWriter — log.Printf в горячем пути только копирует строку в канал;
++// медленные записи (консоль Windows, файл) делает отдельная горутина.
++// Если буфер переполнен — строка дропается (счётчик в dropped), hot path не блокируется.
++type asyncWriter struct {
++	ch      chan []byte
++	done    chan struct{}
++	dropped atomic.Int64
++}
++
++func newAsyncWriter(out io.Writer) *asyncWriter {
++	w := &asyncWriter{ch: make(chan []byte, 1<<16), done: make(chan struct{})}
++	go func() {
++		defer close(w.done)
++		bw := bufio.NewWriterSize(out, 1<<16)
++		for b := range w.ch {
++			bw.Write(b)
++			if len(w.ch) == 0 {
++				bw.Flush()
++			}
++		}
++		bw.Flush()
++	}()
++	return w
++}
++
++func (w *asyncWriter) Write(p []byte) (int, error) {
++	b := make([]byte, len(p))
++	copy(b, p)
++	select {
++	case w.ch <- b:
++	default:
++		w.dropped.Add(1)
++	}
++	return len(p), nil
++}
++
++// Close — дописывает хвост и ждёт writer-горутину. Звать перед выходом.
++func (w *asyncWriter) Close() {
++	if n := w.dropped.Load(); n > 0 {
++		w.ch <- []byte(fmt.Sprintf("[log] dropped %d lines (buffer full)\n", n))
++	}
++	close(w.ch)
++	<-w.done
++}
++
+ // ─── MAIN ───────────────────────────────────────────────────────────────
+ 
+ func main() {
+@@ -1277,14 +1336,6 @@ func main() {
+ 	}
+ 	applyDefaults(&cfg)
+ 
+-	// Log output
+-	if cfg.LogFile != "" {
+-		f, err := os.OpenFile(cfg.LogFile, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0644)
+-		if err != nil {
+-			log.Fatalf("open log: %v", err)
+-		}
+-		log.SetOutput(io.MultiWriter(os.Stdout, f))
+-	}
+ 	log.SetFlags(log.LstdFlags | log.Lmicroseconds)
+ 
+ 	// Сначала грузим ключи и приваты — initHTTPClient нужен privKeys count для pool sizing
+@@ -1300,6 +1351,20 @@ func main() {
+ 		log.Fatalf("keys.txt и wallets.txt не могут быть пустыми")
+ 	}
+ 
++	// Log output — async, ПОСЛЕ всех log.Fatalf (os.Exit не дал бы дописать буфер).
++	var logOut io.Writer = os.Stdout
++	if cfg.LogFile != "" {
++		f, err := os.OpenFile(cfg.LogFile, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0644)
++		if err != nil {
++			log.Fatalf("open log: %v", err)
++		}
++		defer f.Close()
++		logOut = io.MultiWriter(os.Stdout, f)
++	}
++	alog := newAsyncWriter(logOut)
++	log.SetOutput(alog)
++	defer alog.Close()
++
+ 	// Transport'ы готовим после загрузки privKeys — нужен их count для pool size
+ 	initHTTPClient(&cfg)
+ 	initRPCClient(&cfg)
