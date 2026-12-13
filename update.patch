@@ -323,3 +323,6 @@ index 14fcc19..9dd7243 100644
  	// Transport'ы готовим после загрузки privKeys — нужен их count для pool size
  	initHTTPClient(&cfg)
  	initRPCClient(&cfg)
+
+  //Шардинг по edge-IP, а не по TCP. dropsAPIShardPool, resolvedHostIPs.ipForShard, newDropsShardTransport, refreshDropsIPsIfDefault — резолвит несколько IP дроп-API и раскидывает запросы по разным эджам CF. Ты открываешь N TCP на один хост — упираешься в один edge и его per-IP лимит. Это сильнее твоего пула.
+Уважает Retry-After. openSeaVoucherRounds (burstDue/retryAfter/sequentialNow), parseVoucherRetryAfter, openSeaAPIHedgeSession.runScheduleUntil. При 429 не долбит вслепую, а по заголовку. Строка: opensea hedge start mode=… slots=… lanes=… lead=… tick=… ticks=… — расписание раундов с burst на T0.//
